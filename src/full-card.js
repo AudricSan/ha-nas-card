@@ -78,6 +78,7 @@ export const FULL_STYLE = `
                  background: var(--secondary-background-color, rgba(127,127,127,.08)); }
   .info .ihead { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; margin-bottom: 2px; }
   .info .ihead .icon { width: 16px; height: 16px; color: var(--nas-accent); }
+  .info .ihead.crit .icon { color: var(--c); }
   .info .kv { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; min-width: 0; }
   .info .kv > span { color: var(--secondary-text-color); flex: none; }
   .info .kv > b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
@@ -107,6 +108,9 @@ export const FULL_STYLE = `
 // An IPv4 or IPv6 address, or a dotted host name ("nas.home.lan"): what a Ping sensor's device or attribute is
 // recognised as an address by. A plain name ("My NAS") is not one.
 export const HOST_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|[\da-f]*:[\da-f:]+|(?=[a-z\d-]*[a-z])[a-z\d-]+(?:\.[a-z\d-]+)+)$/i;
+
+// RAID states (not crit) that still mean the volume lost its redundancy or is abnormal: the health shield turns red.
+const RAID_ALERT_KEYS = new Set(["raid_rebuilding", "raid_repairing", "status_problem"]);
 
 export class NasCard extends NasBase {
   constructor() {
@@ -262,7 +266,7 @@ export class NasCard extends NasBase {
   // to show; an empty string when none has (then no toggle at all).
   _infoTiles(nas, runtime) {
     const sc = nas.scalars;
-    const tile = (icon, title, body) => `<div class="itile"><div class="ihead">${svgIcon(icon)}<span>${esc(title)}</span></div>${body}</div>`;
+    const tile = (icon, title, body, cls = "") => `<div class="itile"><div class="ihead${cls ? ` ${cls}` : ""}">${svgIcon(icon)}<span>${esc(title)}</span></div>${body}</div>`;
     const kv = (k, v, cls = "", id = "") =>
       `<div class="kv${id ? " clickable" : ""}"${id ? ` role="button" tabindex="0" data-entity="${id}"` : ""}><span>${esc(k)}</span><b class="${cls}" title="${esc(v)}">${esc(v)}</b></div>`;
     const tiles = [];
@@ -282,8 +286,14 @@ export class NasCard extends NasBase {
       );
     // Health: the server status (the security status on Synology) and the worst RAID of the volumes.
     const rows = [];
+    const levels = [];
     const status = this._s(sc.server_status);
-    if (status) rows.push(kv(this._t(nas.brand === "synology" ? "security" : "status"), this._statusText(status, nas.brand), this._statusClass(nas, status), status.entity_id));
+    if (status) {
+      // A security or server status problem is an alert here: red like the shield it turns (amber elsewhere on the card).
+      const cls = this._statusClass(nas, status) === "warn" ? "crit" : this._statusClass(nas, status);
+      levels.push(cls);
+      rows.push(kv(this._t(nas.brand === "synology" ? "security" : "status"), this._statusText(status, nas.brand), cls, status.entity_id));
+    }
     const raidIds = [];
     for (const pool of Object.values(nas.pools || {}))
       for (const vol of Object.values(pool.volumes)) {
@@ -293,10 +303,17 @@ export class NasCard extends NasBase {
     if (raidIds.length) {
       const worst = this._worstRaid(nas);
       const known = raidIds.map((id) => raidState(this._s(id))).filter((r) => r && r.cls !== "na");
-      if (worst) rows.push(kv(this._t("volumes"), this._raidText(worst.rs), worst.rs.cls, worst.id));
+      if (worst) {
+        // A routine task (data scrubbing, consistency check, sync, another task in progress) is no health problem:
+        // its row stays amber, the shield does not turn. Degraded, crashed, rebuilding, repairing or abnormal does.
+        levels.push(worst.rs.cls === "crit" || RAID_ALERT_KEYS.has(worst.rs.key) ? "crit" : "ok");
+        rows.push(kv(this._t("volumes"), this._raidText(worst.rs), worst.rs.cls, worst.id));
+      }
       else if (known.length) rows.push(kv(this._t("volumes"), this._t("status_ok"), "ok", raidIds[0]));
     }
-    if (rows.length) tiles.push(tile(ICONS.shield, this._t("health"), rows.join("")));
+    // Health not good (a row on warn or crit): the shield turns into the red alert shield (#122).
+    const bad = levels.some((l) => l === "warn" || l === "crit") ? "crit" : "";
+    if (rows.length) tiles.push(tile(bad ? ICONS.shieldAlert : ICONS.shield, this._t("health"), rows.join(""), bad));
     if (runtime !== null)
       tiles.push(
         tile(
